@@ -2,10 +2,12 @@
 """포트 스캐너 v3 (nmap 스타일 + 위험도 해설)
 - 일반 스캔: TCP connect / 스텔스 스캔: SYN 반개방 (scapy + Npcap)
 - 대상: IP 한 개, 쉼표로 여러 개, 대역(192.168.0.0/24, 최대 /22)
-- 결과 표 + 행을 누르면 상세(배너·판단 근거·조치), 이전 스캔과 비교, HTML 보고서
+- 결과 표 + 행을 누르면 상세(배너·판단 근거·조치), 이전 스캔과 비교, HTML·CSV 보고서
+- 한국 환경 점검 프리셋(공유기·CCTV·NAS), 배너 버전 기반 CVE 참고 후보
 ※ 반드시 본인 소유이거나 스캔을 허락받은 장비에만 사용하세요.
 """
-import sys, os, socket, ctypes, threading, queue, time, argparse, html, datetime, webbrowser, ipaddress, json, errno
+import sys, os, socket, ctypes, threading, queue, time, argparse, html, datetime, webbrowser, ipaddress, json, errno, csv, re
+from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -46,6 +48,43 @@ PORT_INFO = {
     8080: ("HTTP 대체", M, "개발·관리용 웹 서비스가 자주 쓰는 포트입니다.", "관리 화면이면 외부 차단, 인증 확인."),
     8443: ("HTTPS 대체", L, "관리 콘솔이 자주 쓰는 포트입니다.", "관리 화면이면 접속 IP 제한."),
     27017: ("MongoDB", H, "인증 없이 열려 있다가 대량 유출된 사례가 많습니다.", "외부 차단, 인증 활성화."),
+    # 한국 환경(공유기·CCTV·NAS)에서 자주 보이는 포트. 서비스 이름은 '후보'이며 장비 종류를 확정하지 않습니다.
+    389: ("LDAP", H, "디렉터리 서비스입니다. 암호화 없이 열려 있으면 계정 정보가 노출될 수 있습니다.", "외부 차단, LDAPS(636) 사용, 접근 대역 제한."),
+    465: ("SMTPS", L, "암호화된 메일 전송입니다.", "인증서 점검, 릴레이 제한 확인."),
+    554: ("RTSP (CCTV 후보)", M, "영상 스트리밍 포트입니다. CCTV·NVR 이 인증 없이 영상을 내보내는 경우가 있습니다.", "인증 설정, 기본 암호 변경, 외부 노출 차단."),
+    587: ("SMTP 제출", L, "메일 제출 서비스입니다.", "인증 필수·TLS 설정 확인."),
+    636: ("LDAPS", L, "암호화된 디렉터리 서비스입니다.", "인증서 점검, 접근 대역 제한."),
+    873: ("rsync", H, "파일 동기화 서비스입니다. 인증 없이 열려 있으면 파일이 그대로 받아집니다.", "외부 차단, 인증 설정."),
+    2049: ("NFS", H, "네트워크 파일 공유입니다. 설정이 느슨하면 외부에서 마운트됩니다.", "외부 차단, 허용 IP 제한."),
+    2323: ("Telnet 대체", H, "Telnet 을 다른 포트로 연 것으로 보입니다. IoT 악성코드가 자주 노리는 포트입니다.", "Telnet 비활성화, 기본 계정 제거, 외부 차단."),
+    5000: ("NAS/웹 관리 (후보)", M, "NAS 나 장비 관리 웹이 자주 쓰는 포트입니다.", "외부 노출 차단, 관리자 MFA, 최신 업데이트."),
+    5001: ("NAS HTTPS (후보)", M, "NAS 관리 웹(HTTPS)이 자주 쓰는 포트입니다.", "외부 노출 차단, 관리자 MFA, 최신 업데이트."),
+    6690: ("Synology Drive (후보)", M, "NAS 동기화 서비스가 자주 쓰는 포트입니다.", "필요한 대역만 허용, 업데이트."),
+    7547: ("CWMP/TR-069 (공유기 후보)", M, "통신사 원격 관리 포트입니다. 노출되면 공유기 공격에 악용된 사례가 있습니다.", "통신사 허용 대역·펌웨어 확인 (변경 전 통신사 안내 확인)."),
+    8000: ("웹/CCTV (후보)", M, "웹 관리나 CCTV 서비스가 자주 쓰는 포트입니다.", "인증 확인, 외부 노출 차단."),
+    8081: ("웹/장비 관리 (후보)", M, "장비 관리 웹이 자주 쓰는 포트입니다.", "관리 화면이면 외부 차단, 인증 확인."),
+    8554: ("RTSP 대체 (CCTV 후보)", M, "영상 스트리밍 대체 포트입니다.", "인증 설정, 기본 암호 변경, 외부 노출 차단."),
+    9000: ("장비/웹 (후보)", M, "관리 콘솔이나 CCTV 가 자주 쓰는 포트입니다.", "인증 확인, 외부 노출 차단."),
+    9200: ("Elasticsearch", H, "인증 없이 열려 있으면 저장된 데이터가 그대로 조회됩니다.", "외부 차단, 인증 활성화."),
+    11211: ("Memcached", H, "인증 없이 열려 있으면 정보 유출과 증폭 공격에 쓰입니다.", "외부 차단, bind 설정."),
+    37777: ("CCTV 전용 (후보)", M, "일부 CCTV·NVR 이 쓰는 전용 서비스 포트입니다.", "기본 암호 변경, 외부 노출 차단, 펌웨어 확인."),
+}
+
+# 한국 환경 점검 항목: 포트 -> 점검 문구 목록 (참고용이며 장비 종류를 확정하지 않음)
+KR_CHECKS = {}
+for _ports, _label in (
+    ((80, 443, 8080, 8081, 8443), "공유기/장비 웹 관리: 원격 관리·포트포워딩·UPnP 설정 검토, 관리자 암호 변경 및 펌웨어 업데이트"),
+    ((23, 2323), "공유기/IoT: Telnet 비활성화, 기본 계정 제거 및 관리망 분리"),
+    ((554, 8554, 8000, 9000, 37777), "CCTV/NVR: 영상·관리 서비스 인증, 기본 암호 변경, 외부 노출 차단 및 펌웨어 확인"),
+    ((21, 22, 139, 445, 873, 2049, 5000, 5001, 6690), "NAS: 공유 권한·게스트 계정·관리자 MFA·업데이트·오프라인 백업 점검"),
+    ((7547,), "공유기 통신사 원격 관리: 통신사 허용 대역·펌웨어 확인, 변경 전 통신사 안내 확인"),
+):
+    for _port in _ports:
+        KR_CHECKS.setdefault(_port, []).append(_label)
+_KR = {
+    "공유기": [23, 53, 80, 443, 2323, 7547, 8080, 8081, 8443],
+    "CCTV": [80, 443, 554, 8000, 8080, 8443, 8554, 9000, 37777],
+    "NAS": [21, 22, 80, 139, 443, 445, 873, 2049, 5000, 5001, 6690, 8080, 8081],
 }
 UNKNOWN = ("알 수 없음", Q, "알려진 서비스 목록에 없습니다. 어떤 프로그램이 쓰는지 확인이 필요합니다.",
            "`netstat -ano` 로 해당 포트를 쓰는 프로그램을 찾고, 필요 없으면 종료하세요.")
@@ -54,7 +93,9 @@ COMMON_PORTS = sorted(set(PORT_INFO) | {20, 67, 69, 88, 119, 123, 137, 138, 161,
                                         1080, 1723, 2049, 2375, 3000, 5000, 5060, 5601, 5986, 7001, 8000, 8008, 8081, 8888,
                                         9000, 9090, 9200, 9300, 11211})
 SPEEDS = {"느리게": (50, 2.0), "보통": (200, 1.0), "빠르게": (500, 0.5)}
-PRESETS = ["주요 포트", "전체 포트 (1-65535)", "직접 입력"]
+KOREA_PORTS = sorted({p for v in _KR.values() for p in v})
+PRESETS = ["주요 포트", "한국 환경 (공유기·CCTV·NAS)", "전체 포트 (1-65535)", "직접 입력"]
+P_COMMON, P_KOREA, P_ALL, P_CUSTOM = PRESETS
 
 # ───────── 색 (무광 다크 + 민트) ─────────
 BG, CARD, MINT, TEXT, MUTED, FIELD = "#171821", "#21222D", "#A9DFD8", "#E6E6EA", "#8A8B98", "#2B2C3A"
@@ -165,6 +206,31 @@ def detect_service(banner):
     return None
 
 
+def vulnerability_info(banner):
+    """배너 버전으로 보는 CVE '참고 후보'. 배포판 백포트·설정은 반영하지 못하므로 확정이 아니다."""
+    product, version, cves = "", "", []
+    m = re.search(r"Apache/(\d+\.\d+\.\d+)(?![\d.])", banner, re.I)
+    if m:
+        product, version = "Apache HTTP Server", m.group(1)
+        if version == "2.4.49":
+            cves.append("CVE-2021-41773")
+        if version in ("2.4.49", "2.4.50"):
+            cves.append("CVE-2021-42013")
+    else:
+        m = re.search(r"OpenSSH_(\d+)\.(\d+)(p\d+)?(?![\w.])", banner)
+        if m:
+            product, version = "OpenSSH", m.group(0)[8:]
+            if (8, 5) <= (int(m[1]), int(m[2])) < (9, 8) and m[3] == "p1":
+                cves.append("CVE-2024-6387")
+    refs = [("https://httpd.apache.org/security/vulnerabilities_24.html#" + c) if product == "Apache HTTP Server"
+            else "https://www.openssh.com/security.html" for c in cves]
+    if product:
+        refs.append("https://nvd.nist.gov/vuln/search/results?query=" + quote(product + " " + version))
+    note = ("참고 후보입니다. OS·설정·배포판 보안 패치를 확인하세요. 후보가 없다고 안전하다는 뜻은 아닙니다."
+            if product else "버전을 확인하지 못했습니다.")
+    return dict(product=product, version=version, cve_candidates=cves, references=refs, vulnerability_note=note)
+
+
 # ───────── 스캔 엔진 ─────────
 class Stats:
     def __init__(self):
@@ -262,7 +328,7 @@ def build_row(ip, port, banner):
         else:
             source = "배너 수신(서비스 판별 불가)"
     return dict(ip=ip, port=port, service=svc, level=level, desc=desc, fix=fix, banner=banner,
-                source=source, note=note, change="")
+                source=source, note=note, change="", korea_checks=KR_CHECKS.get(port, []), **vulnerability_info(banner))
 
 
 def run_scan(ips, ports, mode, speed, want_banner, stats, stop, emit):
@@ -363,8 +429,15 @@ def explain(r, private):
         lines.append(f"- 주의: {r['note']}")
     lines.append("- 노출 범위: " + ("사설 IP 입니다. 같은 내부망에서만 열려 있다면 실제 위험은 낮아집니다." if private
                                   else "공인 IP 입니다. 인터넷에서 실제로 접근되는지 확인이 필요합니다."))
+    if r.get("product"):
+        cve = ", ".join(r["cve_candidates"]) or "등록된 후보 없음"
+        lines.append(f"- 버전 참고: {r['product']} {r['version']} → CVE 후보: {cve}  ({r['vulnerability_note']})")
     lines += ["- 이 등급은 '열려 있다는 사실 + 그 포트의 일반적 성격'에 근거한 주의도이며, 취약점이 있다는 뜻은 아닙니다.", "",
               "[조치]", r["fix"]]
+    if r.get("korea_checks"):
+        lines += ["", "[한국 환경 점검]"] + [f"- {c}" for c in r["korea_checks"]]
+    if r.get("references"):
+        lines += ["", "[참고 링크]"] + [f"- {u}" for u in r["references"]]
     return "\n".join(lines)
 
 
@@ -378,13 +451,34 @@ def summarize(rows, alive, secs):
     return "\n".join(lines)
 
 
+def csv_cell(v):
+    """엑셀에서 수식으로 실행되지 않도록 = + - @ 로 시작하는 값 앞에 '를 붙인다."""
+    if isinstance(v, list):
+        v = " | ".join(v)
+    if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + v
+    return v
+
+
+CSV_COLS = ("ip", "port", "service", "level", "source", "change", "desc", "fix", "banner", "korea_checks",
+            "product", "version", "cve_candidates", "references", "vulnerability_note")
+
+
+def save_csv(rows, path):
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_COLS)
+        for r in sorted(rows, key=lambda r: (RANK[r["level"]], ipaddress.ip_address(r["ip"]), r["port"])):
+            w.writerow([csv_cell(r.get(c, "")) for c in CSV_COLS])
+
+
 def make_html(rows, alive, secs, mode, changes, state):
     color = {H: "#d64545", M: "#d99a2b", Q: "#5b7fd6", L: "#3aa876"}
     body = ""
     for r in sorted(rows, key=lambda r: (RANK[r["level"]], r["ip"], r["port"])):
         body += (f"<tr><td>{r['ip']}</td><td>{r['port']}</td><td>{html.escape(r['service'])}<br><small>{r['source']}</small></td>"
                  f"<td style='color:{color[r['level']]};font-weight:700'>{r['level']}</td>"
-                 f"<td>{html.escape(r['desc'])}</td><td>{html.escape(r['fix'])}</td><td>{html.escape(r['banner'])}</td></tr>")
+                 f"<td>{html.escape(r['desc'])}</td><td>{html.escape(r['fix'])}</td><td>{html.escape(r['banner'])}{html.escape(' · CVE 후보: ' + ', '.join(r['cve_candidates'])) if r.get('cve_candidates') else ''}</td></tr>")
     ch = "".join(f"<li>{ip}:{p} {k} {html.escape(d)}</li>" for ip, p, k, d in changes) or "<li>변경 없음 또는 이전 기록 없음</li>"
     summ = html.escape(summarize(rows, alive, secs)).replace("\n", "<br>")
     return f"""<!doctype html><html lang="ko"><meta charset="utf-8"><title>포트 스캔 보고서</title>
@@ -464,13 +558,13 @@ class App(tk.Tk):
         ttk.Label(top, text="IP 하나 · 쉼표로 여러 개 · 192.168.0.0/24 같은 대역", style="Muted.TLabel").grid(row=0, column=2, columnspan=3, sticky="w", padx=6)
 
         ttk.Label(top, text="포트").grid(row=1, column=0, sticky="w", pady=6)
-        self.preset = tk.StringVar(value=PRESETS[0] if not ports else PRESETS[2])
-        cb = ttk.Combobox(top, textvariable=self.preset, values=PRESETS, state="readonly", width=18)
+        self.preset = tk.StringVar(value=P_COMMON if not ports else P_CUSTOM)
+        cb = ttk.Combobox(top, textvariable=self.preset, values=PRESETS, state="readonly", width=26)
         cb.grid(row=1, column=1, padx=6, sticky="w")
         cb.bind("<<ComboboxSelected>>", lambda _e: self._preset_changed())
         self.ports = tk.StringVar(value=ports or "1-1024")
         self.ports_entry = ttk.Entry(top, textvariable=self.ports, width=22)
-        self.ports_entry.grid(row=1, column=2, sticky="w")
+        self.ports_entry.grid(row=1, column=2, sticky="w", padx=(6, 0))
         ttk.Label(top, text="속도").grid(row=1, column=3, sticky="e", padx=(16, 4))
         self.speed = tk.StringVar(value=speed)
         ttk.Combobox(top, textvariable=self.speed, values=list(SPEEDS), state="readonly", width=8).grid(row=1, column=4, sticky="w")
@@ -490,7 +584,7 @@ class App(tk.Tk):
         self.btn.pack(side="left")
         self.stopbtn = ttk.Button(bt, text="중단", command=self.do_stop, state="disabled")
         self.stopbtn.pack(side="left", padx=8)
-        self.savebtn = ttk.Button(bt, text="보고서 저장", command=self.save_report, state="disabled")
+        self.savebtn = ttk.Button(bt, text="보고서 저장 (HTML·CSV)", command=self.save_report, state="disabled")
         self.savebtn.pack(side="left")
 
         # 요약 카드
@@ -567,7 +661,7 @@ class App(tk.Tk):
         w.config(state="disabled")
 
     def _preset_changed(self):
-        self.ports_entry.config(state="normal" if self.preset.get() == PRESETS[2] else "disabled")
+        self.ports_entry.config(state="normal" if self.preset.get() == P_CUSTOM else "disabled")
 
     def toggle_log(self):
         self.log_open = not self.log_open
@@ -587,9 +681,11 @@ class App(tk.Tk):
 
     def get_ports(self):
         p = self.preset.get()
-        if p == PRESETS[0]:
+        if p == P_COMMON:
             return COMMON_PORTS
-        if p == PRESETS[1]:
+        if p == P_KOREA:
+            return KOREA_PORTS
+        if p == P_ALL:
             return list(range(1, 65536))
         return parse_ports(self.ports.get())
 
@@ -688,6 +784,7 @@ class App(tk.Tk):
         os.makedirs(d, exist_ok=True)
         L_ = self.last
         path = os.path.join(d, f"{datetime.datetime.now():%Y%m%d_%H%M%S}.html")
+        save_csv(L_["rows"], path[:-5] + ".csv")
         with open(path, "w", encoding="utf-8") as f:
             f.write(make_html(L_["rows"], L_["alive"], L_["secs"], L_["mode"], L_["changes"], L_["state"]))
         webbrowser.open(path)
@@ -759,18 +856,23 @@ def main():
     ap.add_argument("--auto", action="store_true")
     ap.add_argument("--cli", action="store_true", help="창 없이 터미널로 실행")
     ap.add_argument("--no-banner", action="store_true")
+    ap.add_argument("--preset", choices=["korea"], help="한국 환경 포트 묶음 (공유기·CCTV·NAS). --ports 가 우선")
+    ap.add_argument("--csv", default="", help="결과를 CSV 로 저장 (--cli)")
     ap.add_argument("--shot", default="", help="(개발용) 창 캡처 저장 경로")
     ap.add_argument("--shot-delay", type=int, default=12)
     a = ap.parse_args()
     if a.cli:
         stop, stats = threading.Event(), Stats()
-        ports = parse_ports(a.ports) if a.ports else COMMON_PORTS
+        ports = parse_ports(a.ports) if a.ports else (KOREA_PORTS if a.preset == "korea" else COMMON_PORTS)
         rows, alive = run_scan(parse_targets(a.target), ports, a.mode, a.speed, not a.no_banner, stats, stop, lambda k, v: None)
         changes, _ = diff_and_update(rows, alive, ports, True, not a.no_banner)
         for r in sorted(rows, key=lambda r: (RANK[r["level"]], r["port"])):
             print(f"{r['ip']:>15} {r['port']:>5} {r['service']:<14} {r['level']:<6} {r['source']:<14} {r['banner']}")
         print(summarize(rows, alive, time.time() - stats.t0))
         print("변경:", changes or "없음/이전 기록 없음")
+        if a.csv:
+            save_csv(rows, a.csv)
+            print("CSV 저장:", a.csv)
         return
     app = App(a.target, a.mode, a.ports, a.speed, a.auto)
     if a.shot:   # 개발 확인용: 스캔 후 자기 창만 캡처해 저장하고 종료
